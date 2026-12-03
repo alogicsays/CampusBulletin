@@ -11,7 +11,7 @@ if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--execute" ) ]]; then
   echo "Default is a read-only preview. --execute permanently deletes CampusBulletin resources."
   exit 2
 fi
-[[ "\${1:-}" == "--execute" ]] && mode="execute"
+[[ "${1:-}" == "--execute" ]] && mode="execute"
 
 for tool in aws python3; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Required tool missing: $tool" >&2; exit 127; }
@@ -62,8 +62,29 @@ echo "Buckets to empty:"
 for bucket in "$attachments_bucket" "$frontend_bucket" "$artifact_bucket"; do
   versioning="$(aws s3api get-bucket-versioning --bucket "$bucket" --region "$REGION" --query Status --output text 2>/dev/null || true)"
   [[ "$versioning" == "None" || -z "$versioning" ]] && versioning="unversioned"
-  current_count="$(aws s3api list-objects-v2 --bucket "$bucket" --region "$REGION" --query 'length(Contents || \`[]\`)' --output text)"
-  version_count="$(aws s3api list-object-versions --bucket "$bucket" --region "$REGION" --query 'length(Versions || \`[]\`) + length(DeleteMarkers || \`[]\`)' --output text)"
+  counts="$(python3 - "$bucket" "$REGION" <<'PYCOUNT'
+import json
+import subprocess
+import sys
+bucket, region = sys.argv[1], sys.argv[2]
+key_marker = version_marker = None
+total = 0
+while True:
+    args = ["aws", "s3api", "list-object-versions", "--bucket", bucket, "--region", region, "--output", "json"]
+    if key_marker:
+        args += ["--key-marker", key_marker]
+    if version_marker:
+        args += ["--version-id-marker", version_marker]
+    page = json.loads(subprocess.run(args, check=True, capture_output=True, text=True).stdout)
+    total += len(page.get("Versions", [])) + len(page.get("DeleteMarkers", []))
+    if not page.get("IsTruncated"):
+        break
+    key_marker = page.get("NextKeyMarker")
+    version_marker = page.get("NextVersionIdMarker")
+print(total)
+PYCOUNT
+)"
+  echo "  - $bucket (versioning: $versioning; object versions/delete markers: $counts)"
   echo "  - $bucket (versioning: $versioning; current objects: $current_count; versions/delete markers: $version_count)"
 done
 
@@ -94,18 +115,31 @@ result = subprocess.run(
     ["aws", "s3api", "list-object-versions", "--bucket", bucket, "--region", region, "--output", "json"],
     check=True, capture_output=True, text=True,
 )
-data = json.loads(result.stdout)
-objects = [
-    {"Key": item["Key"], "VersionId": item["VersionId"]}
-    for item in data.get("Versions", []) + data.get("DeleteMarkers", [])
-]
-for offset in range(0, len(objects), 1000):
-    payload = json.dumps({"Objects": objects[offset:offset + 1000], "Quiet": True})
-    subprocess.run(
-        ["aws", "s3api", "delete-objects", "--bucket", bucket, "--region", region, "--delete", payload],
-        check=True,
-    )
-print(f"Deleted {len(objects)} object versions/delete markers from {bucket}.")
+total = 0
+key_marker = version_marker = None
+while True:
+    args = ["aws", "s3api", "list-object-versions", "--bucket", bucket, "--region", region, "--output", "json"]
+    if key_marker:
+        args += ["--key-marker", key_marker]
+    if version_marker:
+        args += ["--version-id-marker", version_marker]
+    data = json.loads(subprocess.run(args, check=True, capture_output=True, text=True).stdout)
+    objects = [
+        {"Key": item["Key"], "VersionId": item["VersionId"]}
+        for item in data.get("Versions", []) + data.get("DeleteMarkers", [])
+    ]
+    for offset in range(0, len(objects), 1000):
+        payload = json.dumps({"Objects": objects[offset:offset + 1000], "Quiet": True})
+        subprocess.run(
+            ["aws", "s3api", "delete-objects", "--bucket", bucket, "--region", region, "--delete", payload],
+            check=True,
+        )
+    total += len(objects)
+    if not data.get("IsTruncated"):
+        break
+    key_marker = data.get("NextKeyMarker")
+    version_marker = data.get("NextVersionIdMarker")
+print(f"Deleted {total} object versions/delete markers from {bucket}.")
 PY
 }
 
