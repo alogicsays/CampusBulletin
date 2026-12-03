@@ -158,7 +158,7 @@ Resources:
                 Action:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                Resource: !GetAtt LifecycleLogGroup.Arn
+                Resource: !Sub '${LifecycleLogGroup.Arn}:*'
               - Sid: QueryAndUpdateNoticeLifecycle
                 Effect: Allow
                 Action:
