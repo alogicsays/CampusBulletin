@@ -1,0 +1,267 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CampusBulletin serverless infrastructure in ap-south-1: DynamoDB, S3, SNS,
+  Lambda, EventBridge, and least-privilege IAM. EC2 is deliberately excluded.
+
+Parameters:
+  LambdaCodeBucket:
+    Type: String
+    Description: Private artifact bucket created by bootstrap-artifacts.yml.
+  LambdaCodeKey:
+    Type: String
+    Description: S3 key of the zipped Lambda package uploaded by scripts/deploy.sh.
+  NotificationEmail:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional email recipient for SNS notifications. The recipient must confirm the subscription.
+  EnableLifecycleSchedule:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable EventBridge automatic lifecycle processing every five minutes. Keep false for lowest recurring cost.
+
+Conditions:
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+  LifecycleScheduleEnabled: !Equals [!Ref EnableLifecycleSchedule, 'true']
+
+Resources:
+  NoticeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: CollegeNotices
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: noticeId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: publishAt
+          AttributeType: S
+        - AttributeName: expiresAt
+          AttributeType: S
+        - AttributeName: notificationStatus
+          AttributeType: S
+        - AttributeName: notificationNextAttemptAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: noticeId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: status-publishAt-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: publishAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: status-expiresAt-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: expiresAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: notificationStatus-notificationNextAttemptAt-index
+          KeySchema:
+            - AttributeName: notificationStatus
+              KeyType: HASH
+            - AttributeName: notificationNextAttemptAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  AttachmentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'campusbulletin-attachments-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'campusbulletin-frontend-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicReadForStaticWebsite
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+
+  NoticePublishedTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: CampusBulletinNoticePublished
+      DisplayName: CampusBulletin
+
+  NoticeEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+      TopicArn: !Ref NoticePublishedTopic
+
+  LifecycleLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'CampusBulletinLifecycleRole-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LifecycleProcessing
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLifecycleLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LifecycleLogGroup.Arn
+              - Sid: QueryAndUpdateNoticeLifecycle
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:UpdateItem
+                Resource:
+                  - !GetAtt NoticeTable.Arn
+                  - !Sub '${NoticeTable.Arn}/index/*'
+              - Sid: PublishNoticeNotifications
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref NoticePublishedTopic
+
+  LifecycleLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/CampusBulletinLifecycle
+      RetentionInDays: 14
+
+  LifecycleLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: CampusBulletinLifecycle
+      Description: Publishes scheduled notices and expires outdated notices.
+      Runtime: nodejs24.x
+      Architectures:
+        - arm64
+      Handler: index.handler
+      Role: !GetAtt LifecycleLambdaRole.Arn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      MemorySize: 128
+      Timeout: 30
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref NoticeTable
+          SNS_TOPIC_ARN: !Ref NoticePublishedTopic
+      LoggingConfig:
+        LogGroup: !Ref LifecycleLogGroup
+
+  LifecycleSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: CampusBulletinLifecycleEveryFiveMinutes
+      Description: Runs CampusBulletin lifecycle processing every five minutes when enabled.
+      ScheduleExpression: rate(5 minutes)
+      State: !If [LifecycleScheduleEnabled, ENABLED, DISABLED]
+      Targets:
+        - Arn: !GetAtt LifecycleLambda.Arn
+          Id: CampusBulletinLifecycle
+
+  AllowEventBridgeInvokeLifecycle:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref LifecycleLambda
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt LifecycleSchedule.Arn
+
+  BackendApplicationAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'CampusBulletinBackendAccess-${AWS::Region}'
+      Description: Attach to the future backend compute role; no EC2 resource is created by this stack.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ManageNoticeRecords
+            Effect: Allow
+            Action:
+              - dynamodb:DeleteItem
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:Scan
+              - dynamodb:UpdateItem
+            Resource: !GetAtt NoticeTable.Arn
+          - Sid: StoreAndReadNoticeAttachments
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+            Resource: !Sub '${AttachmentsBucket.Arn}/attachments/*'
+
+Outputs:
+  AwsRegion:
+    Description: Deploy this stack in Mumbai.
+    Value: !Ref AWS::Region
+  DynamoDbTableName:
+    Value: !Ref NoticeTable
+  AttachmentsBucketName:
+    Value: !Ref AttachmentsBucket
+  FrontendBucketName:
+    Value: !Ref FrontendBucket
+  FrontendWebsiteUrl:
+    Value: !Sub 'http://${FrontendBucket}.s3-website.${AWS::Region}.amazonaws.com'
+  SnsTopicArn:
+    Value: !Ref NoticePublishedTopic
+  LifecycleLambdaName:
+    Value: !Ref LifecycleLambda
+  LifecycleScheduleEnabled:
+    Description: Automatic lifecycle processing is disabled by default to minimize recurring invocations.
+    Value: !Ref EnableLifecycleSchedule
+  BackendAccessPolicyArn:
+    Description: Attach this policy to the backend role when backend hosting is chosen.
+    Value: !Ref BackendApplicationAccessPolicy

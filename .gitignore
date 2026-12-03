@@ -1,0 +1,5 @@
+backend/node_modules/
+lambda/node_modules/
+backend/.env
+*.zip
+.DS_Store

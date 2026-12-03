@@ -1,0 +1,35 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Bootstrap artifact bucket for CampusBulletin Lambda deployment packages. Deploy this
+  stack first; it is intentionally separate because Lambda code must be uploaded before
+  the application infrastructure stack is created.
+
+Parameters:
+  ArtifactBucketName:
+    Type: String
+    Description: Globally unique, lowercase S3 bucket name for deployment artifacts.
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+
+Resources:
+  DeploymentArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref ArtifactBucketName
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+Outputs:
+  ArtifactBucketName:
+    Value: !Ref DeploymentArtifactsBucket
+  ArtifactBucketArn:
+    Value: !GetAtt DeploymentArtifactsBucket.Arn
