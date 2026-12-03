@@ -85,7 +85,6 @@ print(total)
 PYCOUNT
 )"
   echo "  - $bucket (versioning: $versioning; object versions/delete markers: $counts)"
-  echo "  - $bucket (versioning: $versioning; current objects: $current_count; versions/delete markers: $version_count)"
 done
 
 echo "This permanently deletes all objects and versions in these buckets, then deletes both stacks."
@@ -111,11 +110,8 @@ import subprocess
 import sys
 
 bucket, region = sys.argv[1], sys.argv[2]
-result = subprocess.run(
-    ["aws", "s3api", "list-object-versions", "--bucket", bucket, "--region", region, "--output", "json"],
-    check=True, capture_output=True, text=True,
-)
 total = 0
+all_objects = []
 key_marker = version_marker = None
 while True:
     args = ["aws", "s3api", "list-object-versions", "--bucket", bucket, "--region", region, "--output", "json"]
@@ -128,17 +124,21 @@ while True:
         {"Key": item["Key"], "VersionId": item["VersionId"]}
         for item in data.get("Versions", []) + data.get("DeleteMarkers", [])
     ]
-    for offset in range(0, len(objects), 1000):
-        payload = json.dumps({"Objects": objects[offset:offset + 1000], "Quiet": True})
-        subprocess.run(
-            ["aws", "s3api", "delete-objects", "--bucket", bucket, "--region", region, "--delete", payload],
-            check=True,
-        )
-    total += len(objects)
+    all_objects.extend(objects)
     if not data.get("IsTruncated"):
         break
     key_marker = data.get("NextKeyMarker")
     version_marker = data.get("NextVersionIdMarker")
+total = len(all_objects)
+for offset in range(0, total, 1000):
+    payload = json.dumps({"Objects": all_objects[offset:offset + 1000], "Quiet": True})
+    response = subprocess.run(
+        ["aws", "s3api", "delete-objects", "--bucket", bucket, "--region", region, "--delete", payload],
+        check=True, capture_output=True, text=True,
+    )
+    errors = json.loads(response.stdout).get("Errors", [])
+    if errors:
+        raise RuntimeError(f"Failed to delete {len(errors)} objects from {bucket}: {errors[:3]}")
 print(f"Deleted {total} object versions/delete markers from {bucket}.")
 PY
 }
