@@ -9,8 +9,8 @@ coverage/
 .env.*
 !.env.example
 .aws/
-**/credentials
-**/config
+.aws/credentials
+.aws/config
 *.pem
 *.key
 
