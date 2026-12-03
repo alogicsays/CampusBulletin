@@ -1,30 +1,31 @@
-# Digital College Noticeboard
+# CampusBulletin — Digital College Noticeboard
 
-A college-ready noticeboard that lets administrators create, schedule, publish, expire, and manage institutional notices. Students see only currently published, non-expired notices without signing in.
-
-## Problem and solution
-
-Paper notice boards are difficult to update and do not reach students remotely. This application centralizes communication, preserves a planned publishing time, and automatically removes expired items. It uses a lightweight static frontend and a Node.js REST API so the architecture stays easy to demonstrate in a viva.
+CampusBulletin is a college noticeboard application. Administrators can create, edit, delete, schedule and expire notices. Students can browse currently published notices without signing in.
 
 ## Architecture
 
 ```text
-Browser → S3 static website → EC2 Express API → DynamoDB + S3 attachments
-EventBridge (1 minute) → Lambda lifecycle worker → DynamoDB → SNS email
+Browser → S3 static website → Express REST API → DynamoDB + private S3 attachments
+EventBridge (optional, disabled by default) → Lambda lifecycle worker → DynamoDB → SNS email
 ```
 
-| Service | Role |
+| AWS service | Purpose |
 |---|---|
-| S3 | Hosts `frontend/` and stores PDF/JPG/PNG attachments. |
-| EC2 | Runs the Express REST API under an IAM instance role. |
-| DynamoDB | Stores notices and lifecycle status. |
-| Lambda | Publishes due notices and expires old notices. |
-| EventBridge | Invokes Lambda once per minute. |
-| SNS | Emails subscribers after a scheduled notice is published. |
+| S3 | Static frontend hosting, private notice attachments, and private Lambda deployment artifacts. |
+| DynamoDB | Stores notices and their lifecycle/notification state using on-demand capacity. |
+| Lambda | Publishes due notices, retries email notifications and expires old notices. |
+| EventBridge | Optional five-minute Lambda trigger; disabled by default. |
+| SNS | Sends publication notifications to confirmed email subscribers. |
+| IAM | Grants service roles only the permissions they need. |
+| CloudWatch Logs | Stores Lambda execution logs with 14-day retention. |
 
-## Local setup
+The CloudFormation templates target Asia Pacific (Mumbai), ap-south-1. They do not create EC2, NAT Gateway, CloudFront, customer-managed KMS keys, backups or replicas. The Express API is not deployed by the infrastructure script; run it locally for the current demonstration or host it separately later.
 
-Requirements: Node.js 20+. In one terminal:
+## Local development
+
+Requirements: Node.js 20 or later and npm.
+
+Start the backend:
 
 ```bash
 cd backend
@@ -33,116 +34,148 @@ npm install
 npm start
 ```
 
-Serve the `frontend` folder from a second terminal (or VS Code Live Server):
+Serve the frontend in another terminal, for example with VS Code Live Server or:
 
 ```bash
 cd frontend
 npx serve .
 ```
 
-Open the displayed frontend URL. The default API URL is `http://localhost:3000`. In local mode data is in memory and resets whenever the API restarts; this is intentionally separate from AWS mode. Enter `local-demo-key` at the administrator prompt (or the value of `ADMIN_API_KEY`).
+Open the frontend URL. The default API URL is http://localhost:3000. Local mode stores data in memory and resets when the API restarts. The local administrator key is local-demo-key unless ADMIN_API_KEY is changed.
 
-When local mode starts with no notices, it automatically adds ten records marked as demo content. They include seven active published notices, two scheduled notices, and one expired notice so the public board, filters, management screen, and statistics can be demonstrated immediately. Seeding never runs in `STORAGE_MODE=aws`, never overwrites existing local notices, and does not duplicate records within a running local environment.
+When an empty local store starts, the app seeds ten demo notices: seven active published, two scheduled and one expired. Seeding is local-mode only and does not overwrite existing notices.
 
-Run checks:
+Run backend and Lambda tests:
 
 ```bash
 cd backend
 npm test
 ```
 
-## API
+## API overview
 
-Public endpoints: `GET /api/notices`, `GET /api/notices/:id` (only active published notices).
+Public endpoints: GET /api/notices and GET /api/notices/:id (only active published notices).
 
-Administrator endpoints require `x-admin-key`: `POST /api/notices` (multipart attachment), `PUT /api/notices/:id`, `DELETE /api/notices/:id`, `GET /api/admin/notices`, and `GET /api/admin/stats`.
+Administrator endpoints require the x-admin-key header: POST /api/notices (multipart attachment), PUT /api/notices/:id, DELETE /api/notices/:id, GET /api/admin/notices, and GET /api/admin/stats.
 
-Attachments are limited to PDF, JPG, and PNG, with a 5 MB default limit. The AWS adapter returns short-lived S3 download URLs rather than exposing raw object keys.
+Attachments are PDF, JPG or PNG, with a default 5 MB limit. In AWS mode, the API returns short-lived S3 download URLs; attachment objects remain private.
 
-## Database structure
+## DynamoDB and notification lifecycle
 
-Each item contains `noticeId`, `title`, `description`, `department`, `category`, `createdAt`, `updatedAt`, `publishAt`, `expiresAt`, `status`, `notificationSent`, and optional `attachment` metadata. See [the table schema](infrastructure/dynamodb-schema.md).
+The CollegeNotices table uses noticeId (String) as its partition key and on-demand billing. It has three GSIs:
 
-## AWS deployment
+| Index | Partition key | Sort key | Purpose |
+|---|---|---|---|
+| status-publishAt-index | status | publishAt | Finds scheduled notices whose publish time is due. |
+| status-expiresAt-index | status | expiresAt | Finds published notices whose expiry time is due. |
+| notificationStatus-notificationNextAttemptAt-index | notificationStatus | notificationNextAttemptAt | Finds pending notifications and abandoned processing claims ready for retry. |
 
-### CloudFormation automation (Mumbai)
+Dates are ISO-8601 UTC strings. When a scheduled notice is published, Lambda creates an outbox state on the same item: PENDING, PROCESSING or SENT. Claims use a ten-minute recoverable lease, retry backoff and bounded concurrency.
 
-The repository includes a deployment-ready CloudFormation workflow that creates the AWS infrastructure in `ap-south-1` only. It deliberately does **not** create EC2, a NAT gateway, CloudFront, customer-managed KMS keys, backups, or any database replicas. The backend can be deployed later and should receive the `BackendAccessPolicyArn` stack output on its compute role.
+SNS and DynamoDB do not share an atomic transaction. If SNS accepts a message but Lambda fails before recording SENT, a retry can produce a duplicate email. Messages include a stable notice reference to help identify duplicates.
 
-| Resource | Name or naming pattern | Why it exists |
-|---|---|---|
-| DynamoDB table | `CollegeNotices` | Matches `DYNAMODB_TABLE` and includes the exact `status-publishAt-index` and `status-expiresAt-index` lifecycle indexes. |
-| Private attachment bucket | `campusbulletin-attachments-ACCOUNT-ap-south-1` | Matches `S3_ATTACHMENTS_BUCKET`; only object access under `attachments/` is granted. |
-| Static frontend bucket | `campusbulletin-frontend-ACCOUNT-ap-south-1` | S3 website host for the existing HTML/CSS/JavaScript frontend. It is intentionally public-read so students can access the site. |
-| Artifact bucket | `campusbulletin-artifacts-ACCOUNT-ap-south-1` | Private bootstrap bucket used only to upload the Lambda ZIP before the main stack exists. |
-| SNS topic | `CampusBulletinNoticePublished` | Matches Lambda `SNS_TOPIC_ARN`; an email subscription is optional and must be confirmed. |
-| Lambda | `CampusBulletinLifecycle` | Runs the existing `lambda/index.js` with `DYNAMODB_TABLE` and `SNS_TOPIC_ARN`. |
-| EventBridge rule | `CampusBulletinLifecycleEveryMinute` | Invokes lifecycle processing every minute. |
-| IAM | Lambda role plus future-backend managed policy | Least privilege for lifecycle DynamoDB/SNS/log access and future backend DynamoDB/S3 access. |
+See infrastructure/dynamodb-schema.md for the full table schema.
 
-The `scripts/deploy.sh` workflow first validates both templates, deploys a small private artifact-bucket stack, packages the existing Lambda dependencies, uploads the ZIP, then deploys the main stack. It never reads or prints AWS credentials. It uses the account ID only to derive globally unique bucket names.
+## AWS validation and deployment
+
+Do not deploy until you have reviewed AWS pricing, your account and region, and the proposed change sets. The templates create billable resources even when usage is low. Free Tier eligibility and prices vary by account, region, service and usage; this project does not guarantee zero cost.
+
+Prerequisites: AWS CLI installed and authenticated locally, Node.js/npm, zip, and an IAM identity permitted to validate templates, manage the named CloudFormation stacks, upload to the artifact bucket and pass the Lambda role as required.
+
+The scripts use your local AWS CLI identity. Never put access keys, secret keys, session tokens or passwords in source files, GitHub, command arguments or ChatGPT.
+
+First run validation:
 
 ```bash
-# Local syntax/CloudFormation validation only; creates no AWS resources.
-aws cloudformation validate-template --region ap-south-1 --template-body file://infrastructure/bootstrap-artifacts.yml
-aws cloudformation validate-template --region ap-south-1 --template-body file://infrastructure/campusbulletin.yml
-
-# After reviewing the resource list and explicitly deciding to create resources:
-chmod +x scripts/deploy.sh scripts/cleanup.sh
-chmod +x scripts/validate.sh
+chmod +x scripts/*.sh
 ./scripts/validate.sh
-./scripts/deploy.sh
-
-# Optional: creates an SNS email subscription. Confirm the AWS email afterwards.
-./scripts/deploy.sh your-email@example.com
 ```
 
-After the stack completes, configure a separately hosted backend with the returned values:
+The deployment script defaults to validation/plan mode. It verifies the AWS account and region and runs validation; it does not create stacks, buckets, uploads or change sets:
+
+```bash
+./scripts/deploy.sh
+```
+
+Only after reviewing costs and deciding to proceed, explicitly request execution:
+
+```bash
+./scripts/deploy.sh --execute
+```
+
+Execution creates a bootstrap change set, displays the resource changes and requires you to type the exact bootstrap stack name. It then packages and uploads the Lambda artifact, creates the application change set, displays its changes and requires the exact application stack name before execution.
+
+The EventBridge schedule remains disabled unless explicitly enabled:
+
+```bash
+./scripts/deploy.sh --execute --enable-lifecycle-schedule
+```
+
+To request an SNS email subscription, provide an address; AWS sends a confirmation email that the recipient must approve:
+
+```bash
+./scripts/deploy.sh --execute --email you@example.com
+```
+
+The schedule is disabled by default. While disabled, scheduled publishing and expiry do not happen automatically; invoke Lambda manually for lifecycle testing. Enabling the schedule creates a recurring EventBridge rule at five-minute intervals and may incur charges.
+
+### Resources created by CloudFormation
+
+- DynamoDB table CollegeNotices with three GSIs and on-demand billing.
+- Private S3 attachment bucket.
+- Public-read S3 static website bucket (only frontend assets belong here).
+- Private S3 artifact bucket created by the bootstrap stack.
+- SNS topic and optional email subscription.
+- Node.js 24 ARM64 Lambda function (128 MB, 30-second timeout).
+- EventBridge rule, disabled by default.
+- Lambda IAM role, CloudWatch log group (14-day retention), and a managed policy for a future backend compute role.
+
+The deploy script does not launch EC2, deploy the Express API or upload the frontend website files. Those are separate follow-up tasks and should not be assumed to be live after stack deployment.
+
+### Backend configuration after infrastructure deployment
+
+Use CloudFormation outputs to configure the backend. Attach the BackendAccessPolicyArn output to the IAM role of the backend compute environment when you choose to host it. Do not create long-lived IAM access keys for the application.
 
 ```ini
 STORAGE_MODE=aws
 AWS_REGION=ap-south-1
 DYNAMODB_TABLE=CollegeNotices
-S3_ATTACHMENTS_BUCKET=<AttachmentsBucketName stack output>
+S3_ATTACHMENTS_BUCKET=<AttachmentsBucketName output>
+ADMIN_API_KEY=<long-random-secret>
+PORT=3000
 ```
 
-Before uploading the static frontend, change `frontend/js/config.js` to the future HTTPS backend API URL. The frontend bucket’s website endpoint is HTTP-only; add CloudFront later only if HTTPS/custom-domain delivery is needed.
+Update frontend/js/config.js with the actual HTTPS API URL before making the frontend available publicly. The S3 website endpoint itself is HTTP-only; use an HTTPS-capable hosting arrangement before using it for a public production deployment.
 
-### Cost and deletion notes
+## Costs and safe cleanup
 
-The table uses DynamoDB on-demand capacity, Lambda uses 128 MB ARM64, and the EventBridge rule has no scheduler infrastructure to manage. These are low-usage, free-tier-friendly choices, but are not a guarantee of zero cost. Potential charges can come from DynamoDB reads/writes and index storage, Lambda invocations/duration, EventBridge invocations above any allowance, S3 storage/requests/data transfer, CloudWatch log ingestion/storage, and SNS deliveries. Review current Mumbai pricing and your account’s Free Tier eligibility before deployment.
+Potential charges include DynamoDB reads/writes and index storage, Lambda invocations and duration, EventBridge invocations, S3 storage/requests/data transfer, CloudWatch logs and SNS deliveries. The templates avoid EC2, NAT Gateway and CloudFront, but this does not guarantee a zero bill. Review current AWS pricing and your account's Free Tier/credits before approving deployment. Set an AWS Budget/alert if available.
 
-`scripts/cleanup.sh --force` is deliberately destructive: it deletes all attachment objects and frontend files, then deletes both stacks and the Lambda artifact. Do not run it while you need any notice data.
+The cleanup script is read-only by default. It verifies the AWS account and region, checks both stack states, confirms bucket names match this project/account, and previews object/version counts:
 
-1. **DynamoDB:** Create `CollegeNotices` and both GSIs described in `infrastructure/dynamodb-schema.md`.
-2. **S3 attachments:** Create a private bucket. Grant the EC2 role `s3:PutObject` and `s3:GetObject` on `attachments/*`; CORS is not required because the API makes uploads. Do not make attachments public.
-3. **EC2 API:** Launch a free-tier-eligible instance where available, attach an IAM role with DynamoDB read/write and attachment S3 permissions, install Node.js 20, copy `backend/`, run `npm ci` (after generating a lockfile) or `npm install`, and create `.env`:
-   ```ini
-   STORAGE_MODE=aws
-   AWS_REGION=ap-south-1
-   DYNAMODB_TABLE=CollegeNotices
-   S3_ATTACHMENTS_BUCKET=your-private-attachment-bucket
-   ADMIN_API_KEY=use-a-long-random-value
-   PORT=3000
-   ```
-   Place a reverse proxy/TLS endpoint in front of the API for public use and restrict the EC2 security group to HTTP(S)/SSH from appropriate sources.
-4. **S3 frontend:** Create a separate static website bucket, upload `frontend/`, enable static website hosting (or CloudFront), and set `window.NOTICEBOARD_API_URL` in `frontend/js/config.js` to the HTTPS EC2 API URL. Configure API CORS to allow that frontend origin instead of `*` for production.
-5. **SNS:** Create a standard topic, subscribe an email address, and confirm the email sent by AWS. Keep its ARN for Lambda.
-6. **Lambda:** From `lambda/`, run `npm install`, zip `index.js`, `node_modules`, and `package.json`, then create a Node.js 20 Lambda. Set `DYNAMODB_TABLE` and `SNS_TOPIC_ARN`. Its IAM role needs `dynamodb:Query`, `dynamodb:UpdateItem` on the table/indexes and `sns:Publish` on the topic.
-7. **EventBridge:** Create a scheduled rule with `rate(1 minute)` and make the Lambda its target. Permit EventBridge to invoke the Lambda when prompted.
+```bash
+./scripts/cleanup.sh
+```
 
-The Lambda uses conditional DynamoDB updates. Only a worker that changes `SCHEDULED` to `PUBLISHED` may claim notification delivery, which prevents duplicate emails during overlapping/repeated EventBridge invocations. Review CloudWatch logs for failed SNS delivery. AWS pricing and Free Tier eligibility depend on account, region, and usage.
+Only after reviewing the preview and deciding to permanently delete notices, attachments, frontend objects, deployment artifacts and both CloudFormation stacks:
+
+```bash
+./scripts/cleanup.sh --execute
+```
+
+It then requires the exact phrase DELETE campusbulletin-infrastructure followed by the 12-digit AWS account ID. The script removes object versions and delete markers as well as current objects so versioned buckets can be emptied. Do not run execution mode if you need any project data. Cleanup targets only the two named CampusBulletin stacks and their three verified buckets.
 
 ## Verification checklist
 
-- Create an immediate notice; it appears on the public board.
-- Upload a PDF/JPG/PNG and open its attachment link.
-- Create a future notice; it appears as `SCHEDULED` only in admin.
-- Set a short expiry; after the Lambda run it becomes `EXPIRED` and disappears publicly.
-- Confirm the SNS subscription, schedule a notice, and verify the email arrives once.
-- Invoke Lambda twice for the same due item; conditional updates leave status/email processing idempotent.
-- Submit missing fields or expiry before publish time; API returns validation errors.
+- Create an immediate notice and confirm it appears on the public board.
+- Upload a PDF/JPG/PNG and open its attachment through the API.
+- Create a future notice and confirm it is visible only to administrators while scheduled.
+- Invoke Lambda after the publish time and confirm the status becomes PUBLISHED.
+- Invoke Lambda after expiry and confirm the status becomes EXPIRED.
+- Confirm an SNS email subscription and test a publication notification.
+- Simulate an SNS failure and verify the notification returns to PENDING with a later retry time.
+- Verify repeated/concurrent Lambda runs do not claim the same notification simultaneously.
 
-## Limits and next steps
+## Limitations and future work
 
-The simple administrator key is suitable for a course demonstration, not production identity management. Future work could add Cognito, department-specific roles, audit history, CloudFront, and attachment malware scanning.
+The administrator API key is suitable for a controlled course demonstration, not production identity management. Production extensions could add Cognito, department-specific roles, audit history, HTTPS hosting/CDN, and attachment malware scanning.
